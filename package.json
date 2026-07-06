@@ -1,0 +1,19 @@
+{
+  "name": "agent-platform",
+  "version": "1.0.0",
+  "private": true,
+  "description": "AI Agent 学习项目 — 把旧业务代码封装成工具，用 LLM 驱动",
+  "scripts": {
+    "dev": "pnpm --filter @agent/app dev",
+    "cli": "pnpm --filter @agent/app cli",
+    "server": "pnpm --filter @agent/app server",
+    "build": "pnpm -r build",
+    "clean": "pnpm -r exec rm -rf dist node_modules"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "typescript": "^6.0.3"
+  }
+}

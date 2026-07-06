@@ -1,0 +1,13 @@
+{
+  "name": "@agent/core",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "main": "./src/index.ts",
+  "scripts": {
+    "build": "tsc"
+  },
+  "dependencies": {
+    "openai": "^4.73.0"
+  }
+}

@@ -1,0 +1,24 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "esModuleInterop": true,
+    "strict": true,
+    "skipLibCheck": true,
+    "forceConsistentCasingInFileNames": true,
+    "resolveJsonModule": true,
+    "declaration": true,
+    "declarationMap": true,
+    "sourceMap": true,
+    "outDir": "./dist",
+    "baseUrl": ".",
+    "paths": {
+      "@agent/core": ["./packages/agent-core/src"],
+      "@agent/tools": ["./packages/business-tools/src"],
+      "@agent/mcp": ["./packages/mcp-gateway/src"],
+      "@agent/skills": ["./packages/skill-loader/src"]
+    }
+  },
+  "exclude": ["node_modules", "dist"]
+}

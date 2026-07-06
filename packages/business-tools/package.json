@@ -1,0 +1,13 @@
+{
+  "name": "@agent/tools",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "main": "./src/index.ts",
+  "scripts": {
+    "build": "tsc"
+  },
+  "dependencies": {
+    "@agent/core": "workspace:*"
+  }
+}
