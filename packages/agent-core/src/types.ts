@@ -85,6 +85,8 @@ export interface LlmConfig {
   temperature?: number;
   /** 最大输出 token */
   maxTokens?: number;
+  /** HTTP 请求超时（毫秒），默认 60000 */
+  timeout?: number;
   /** 重试配置 */
   retry?: {
     /** 最大重试次数，默认 3 */

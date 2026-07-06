@@ -34,6 +34,7 @@ export class LlmClient {
     this.client = new OpenAI({
       apiKey: config.apiKey,
       baseURL: config.baseUrl,
+      timeout: config.timeout ?? 60000,
     });
     this.logger = new Logger('LlmClient');
   }
@@ -96,9 +97,24 @@ export class LlmClient {
       max_tokens: this.config.maxTokens ?? 4096,
     });
 
-    // 4. 解析响应
+    // 4. 空 choices 保护
+    if (!response.choices || response.choices.length === 0) {
+      this.logger.error('API 返回空 choices 数组');
+      throw new Error('API 返回空响应，请重试');
+    }
+
     const choice = response.choices[0];
     const message = choice.message;
+
+    // 安全的 finish_reason 映射
+    const validReasons = ['stop', 'tool_calls', 'length', 'content_filter'];
+    let finishReason: LlmResponse['finishReason'];
+    if (validReasons.includes(choice.finish_reason)) {
+      finishReason = choice.finish_reason as LlmResponse['finishReason'];
+    } else {
+      this.logger.warn(`未知 finish_reason: ${choice.finish_reason}，按 stop 处理`);
+      finishReason = 'stop';
+    }
 
     return {
       content: message.content,
@@ -110,7 +126,7 @@ export class LlmClient {
           arguments: tc.function.arguments,
         },
       })),
-      finishReason: choice.finish_reason as LlmResponse['finishReason'],
+      finishReason,
       usage: response.usage ? {
         promptTokens: response.usage.prompt_tokens,
         completionTokens: response.usage.completion_tokens,
