@@ -12,6 +12,7 @@ import { allTools } from '@agent/tools';
 import { McpGateway } from '@agent/mcp';
 import { SkillLoader, formatSkillsForPrompt } from '@agent/skills';
 import { getLlmConfig, BASE_SYSTEM_PROMPT, buildSystemPrompt, loadAgentConfig } from './config.js';
+import { SessionManager } from './SessionManager.js';
 
 // ---- 初始化 ----
 async function bootstrap() {
@@ -25,7 +26,6 @@ async function bootstrap() {
 
   const config = getLlmConfig();
   const llm = new LlmClient(config);
-  const memory = new Memory(100, 20);
   const tools = new ToolRegistry();
 
   // ---- 加载 Agent 全局配置 ----
@@ -55,8 +55,11 @@ async function bootstrap() {
   // ---- 动态构建 System Prompt（根据实际注册的工具 + Skills） ----
   const toolDefs = tools.getDefinitions();
   const fullSystemPrompt = buildSystemPrompt(toolDefs, skillsPrompt || undefined);
-  memory.setSystem(fullSystemPrompt);
 
+  const sessions = new SessionManager();
+  const sessionId = sessions.create(fullSystemPrompt);
+  // CLI 只有一个会话，直接复用
+  const memory = sessions.get(sessionId)!;
   const agent = new AgentLoop(llm, memory, tools);
 
   // ---- 启动日志 ----
@@ -68,7 +71,7 @@ async function bootstrap() {
   }
   console.log('');
 
-  return { agent, memory, gateway, skills, skillsPrompt };
+  return { agent, memory, gateway, skills, skillsPrompt, sessions, sessionId };
 }
 
 // ---- CLI 交互循环 ----

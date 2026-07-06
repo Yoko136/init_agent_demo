@@ -1,12 +1,15 @@
 // ============================================================
-// app/src/server.ts — HTTP + SSE Server
+// app/src/server.ts — HTTP + SSE Server (v2)
 // ============================================================
 // 启动: pnpm server
 // 端点:
-//   POST /chat              — 普通 JSON 对话
-//   GET  /chat/stream?msg=  — SSE 流式对话（实时看工具调用）
-//   GET  /health            — 健康检查
-//   GET  /tools             — 查看已注册工具
+//   POST /session           — 创建会话 (多轮对话)
+//   GET  /session/:id        — 查看会话信息
+//   DELETE /session/:id      — 删除会话
+//   POST /chat               — JSON 对话 (可选 sessionId)
+//   GET  /chat/stream?msg=&sessionId= — SSE 流式对话
+//   GET  /health             — 健康检查
+//   GET  /tools              — 查看已注册工具
 // ============================================================
 
 import http from 'node:http';
@@ -15,39 +18,42 @@ import { allTools } from '@agent/tools';
 import { McpGateway } from '@agent/mcp';
 import { SkillLoader, formatSkillsForPrompt } from '@agent/skills';
 import { getLlmConfig, buildSystemPrompt, loadAgentConfig } from './config.js';
+import { SessionManager } from './SessionManager.js';
 import type { AgentStep } from '@agent/core';
 
-// ---- 全局状态 ----
-let gateway: McpGateway | undefined;
-let tools: ToolRegistry;
-let skillsPrompt: string = '';
+// ---- ServerContext ----
+interface ServerContext {
+  llm: LlmClient;
+  tools: ToolRegistry;
+  sessions: SessionManager;
+  gateway?: McpGateway;
+  skillsPrompt: string;
+}
 
-async function init() {
-  // LLM
+// ---- 初始化 ----
+async function init(): Promise<ServerContext> {
   const llmConfig = getLlmConfig();
   const llm = new LlmClient(llmConfig);
-
-  // 配置
   const agentConfig = loadAgentConfig();
 
-  // MCP
-  tools = new ToolRegistry();
+  const tools = new ToolRegistry();
+  let gateway: McpGateway | undefined;
   let mcpToolCount = 0;
+
   if (agentConfig.mcp.servers.length > 0) {
     gateway = new McpGateway(agentConfig.mcp.servers);
     await gateway.initialize();
-    const mcpTools = gateway.getToolDefinitions();
-    tools.registerAll(mcpTools);
-    mcpToolCount = mcpTools.length;
+    tools.registerAll(gateway.getToolDefinitions());
+    mcpToolCount = gateway.totalToolCount;
   }
 
-  // 业务工具
   tools.registerAll(allTools);
 
-  // Skills
   const loader = new SkillLoader(agentConfig.skills.directory);
   const skills = loader.load();
-  skillsPrompt = formatSkillsForPrompt(skills) || '';
+  const skillsPrompt = formatSkillsForPrompt(skills) || '';
+
+  const sessions = new SessionManager();
 
   console.log(`\n🚀 HTTP Server 已就绪`);
   console.log(`   📡 API: ${llmConfig.baseUrl}`);
@@ -55,72 +61,108 @@ async function init() {
   console.log(`   🔧 工具: ${tools.listToolNames().length} (业务 ${allTools.length} + MCP ${mcpToolCount})`);
   console.log(`   📚 技能: ${skills.length} 个\n`);
 
-  return { llm };
+  return { llm, tools, sessions, gateway, skillsPrompt };
 }
 
-// ============================================================
-// POST /chat — 普通对话
-// ============================================================
-async function handleChat(req: http.IncomingMessage, res: http.ServerResponse, llm: LlmClient) {
-  const body = await readBody(req);
-  let message: string;
+// ---- 工具函数 ----
+const MAX_BODY_BYTES = 102400; // 100KB
+
+function readBody(req: http.IncomingMessage, maxBytes = MAX_BODY_BYTES): Promise<string> {
+  return new Promise((resolve, reject) => {
+    let data = '';
+    let size = 0;
+    req.on('data', chunk => {
+      size += chunk.length;
+      if (size > maxBytes) {
+        req.destroy();
+        reject(new Error('BODY_TOO_LARGE'));
+        return;
+      }
+      data += chunk;
+    });
+    req.on('end', () => resolve(data));
+    req.on('error', reject);
+  });
+}
+
+function sendJson(res: http.ServerResponse, status: number, data: any) {
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Access-Control-Allow-Origin': '*',
+  });
+  res.end(JSON.stringify(data));
+}
+
+function parseBody(body: string): { message?: string; sessionId?: string } | null {
+  try { return JSON.parse(body); }
+  catch { return null; }
+}
+
+function getAgent(ctx: ServerContext, sessionId?: string): { memory: Memory; agent: AgentLoop } {
+  const toolDefs = ctx.tools.getDefinitions();
+  const prompt = buildSystemPrompt(toolDefs, ctx.skillsPrompt);
+
+  let memory: Memory;
+  if (sessionId) {
+    memory = ctx.sessions.get(sessionId);
+    if (!memory) {
+      memory = new Memory(100, 20);
+      memory.setSystem(prompt);
+    }
+  } else {
+    memory = new Memory(100, 20);
+    memory.setSystem(prompt);
+  }
+
+  const agent = new AgentLoop(ctx.llm, memory, ctx.tools);
+  return { memory, agent };
+}
+
+// ---- 处理器 ----
+async function handleChat(req: http.IncomingMessage, res: http.ServerResponse, ctx: ServerContext) {
+  let body: string;
   try {
-    message = JSON.parse(body).message;
-    if (!message) throw new Error('缺少 message');
+    body = await readBody(req);
   } catch {
-    res.writeHead(400, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ error: '请求体格式: {"message": "你的问题"}' }));
+    sendJson(res, 413, { error: '请求体过大，最大 100KB' });
     return;
   }
 
-  // 每次请求独立 Memory（无状态）
-  const memory = new Memory(100, 20);
-  const toolDefs = tools.getDefinitions();
-  memory.setSystem(buildSystemPrompt(toolDefs, skillsPrompt));
-  const agent = new AgentLoop(llm, memory, tools);
+  const parsed = parseBody(body);
+  if (!parsed || !parsed.message) {
+    sendJson(res, 400, { error: '请求体格式: {"message": "你的问题", "sessionId?": "sess_xxx"}' });
+    return;
+  }
 
-  const steps: Array<{ action: string; tool?: string; args?: any; result?: any }> = [];
+  const { memory, agent } = getAgent(ctx, parsed.sessionId);
+  const steps: Array<{ tool?: string; args?: any; result?: any }> = [];
 
   try {
-    const result = await agent.run(message, {
+    const result = await agent.run(parsed.message, {
       maxIterations: 10,
       onStep: (step: AgentStep) => {
         if (step.action === 'call_tool') {
-          steps.push({
-            action: 'call_tool',
-            tool: step.toolName,
-            args: step.toolArgs,
-            result: step.toolResult,
-          });
+          steps.push({ tool: step.toolName, args: step.toolArgs, result: step.toolResult });
         }
       },
     });
 
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({
-      reply: result.reply,
-      steps,
-      usage: result.totalUsage,
-    }));
+    sendJson(res, 200, { reply: result.reply, steps, usage: result.totalUsage });
   } catch (error: any) {
-    res.writeHead(500, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ error: error.message }));
+    sendJson(res, 500, { error: error.message });
   }
 }
 
-// ============================================================
-// GET /chat/stream?msg=xxx — SSE 流式对话
-// ============================================================
-async function handleChatStream(req: http.IncomingMessage, res: http.ServerResponse, llm: LlmClient) {
+async function handleChatStream(req: http.IncomingMessage, res: http.ServerResponse, ctx: ServerContext) {
   const url = new URL(req.url!, `http://${req.headers.host || 'localhost'}`);
   const message = url.searchParams.get('msg');
+  const sessionId = url.searchParams.get('sessionId') || undefined;
+
   if (!message) {
-    res.writeHead(400, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ error: '缺少 msg 参数: /chat/stream?msg=你的问题' }));
+    sendJson(res, 400, { error: '缺少 msg 参数: /chat/stream?msg=你的问题' });
     return;
   }
 
-  // SSE headers
   res.writeHead(200, {
     'Content-Type': 'text/event-stream; charset=utf-8',
     'Cache-Control': 'no-cache',
@@ -132,35 +174,30 @@ async function handleChatStream(req: http.IncomingMessage, res: http.ServerRespo
     res.write(`event: ${type}\ndata: ${JSON.stringify(data)}\n\n`);
   };
 
-  const memory = new Memory(100, 20);
-  const toolDefs = tools.getDefinitions();
-  memory.setSystem(buildSystemPrompt(toolDefs, skillsPrompt));
-  const agent = new AgentLoop(llm, memory, tools);
+  const { agent } = getAgent(ctx, sessionId);
+  const abortController = new AbortController();
+
+  // 客户端断开 → 取消 Agent
+  req.on('close', () => {
+    abortController.abort();
+  });
 
   try {
     send('status', { status: 'thinking' });
 
     const result = await agent.run(message, {
       maxIterations: 10,
+      signal: abortController.signal,
       onStep: (step: AgentStep) => {
         if (step.state === AgentState.ACTING) {
-          send('tool_call', {
-            tool: step.toolName,
-            args: step.toolArgs,
-            result: step.toolResult,
-          });
+          send('tool_call', { tool: step.toolName, args: step.toolArgs, result: step.toolResult });
         } else if (step.state === AgentState.ERROR) {
           send('error', { message: step.content });
         }
       },
     });
 
-    // 在 agent.run() 完成后发送结果（不能在 onStep 回调里引用 result）
-    send('reply', {
-      content: result.reply,
-      usage: result.totalUsage,
-      steps: result.steps.length,
-    });
+    send('reply', { content: result.reply, usage: result.totalUsage, steps: result.steps.length });
     send('done', {});
   } catch (error: any) {
     send('error', { message: error.message });
@@ -170,35 +207,15 @@ async function handleChatStream(req: http.IncomingMessage, res: http.ServerRespo
   }
 }
 
-// ============================================================
-// 工具函数
-// ============================================================
-function readBody(req: http.IncomingMessage): Promise<string> {
-  return new Promise((resolve, reject) => {
-    let data = '';
-    req.on('data', chunk => data += chunk);
-    req.on('end', () => resolve(data));
-    req.on('error', reject);
-  });
-}
-
-function sendJson(res: http.ServerResponse, status: number, data: any) {
-  res.writeHead(status, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
-  res.end(JSON.stringify(data));
-}
-
-// ============================================================
-// 启动
-// ============================================================
+// ---- 启动 ----
 async function main() {
-  const { llm } = await init();
+  const ctx = await init();
 
   const server = http.createServer(async (req, res) => {
-    // CORS
     if (req.method === 'OPTIONS') {
       res.writeHead(204, {
         'Access-Control-Allow-Origin': '*',
-        'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+        'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
         'Access-Control-Allow-Headers': 'Content-Type',
       });
       res.end();
@@ -207,16 +224,35 @@ async function main() {
 
     const url = new URL(req.url!, `http://${req.headers.host || 'localhost'}`);
 
+    // 路由
     if (req.method === 'GET' && url.pathname === '/health') {
-      sendJson(res, 200, { status: 'ok', tools: tools.listToolNames().length });
+      sendJson(res, 200, { status: 'ok', tools: ctx.tools.listToolNames().length });
     } else if (req.method === 'GET' && url.pathname === '/tools') {
-      sendJson(res, 200, { tools: tools.getDefinitions() });
+      sendJson(res, 200, { tools: ctx.tools.getDefinitions() });
+    } else if (req.method === 'POST' && url.pathname === '/session') {
+      const sessionId = ctx.sessions.create(buildSystemPrompt(ctx.tools.getDefinitions(), ctx.skillsPrompt));
+      sendJson(res, 201, { sessionId });
+    } else if (req.method === 'GET' && url.pathname.startsWith('/session/')) {
+      const id = url.pathname.split('/session/')[1];
+      const info = ctx.sessions.info(id);
+      info ? sendJson(res, 200, info) : sendJson(res, 404, { error: '会话不存在' });
+    } else if (req.method === 'DELETE' && url.pathname.startsWith('/session/')) {
+      const id = url.pathname.split('/session/')[1];
+      const ok = ctx.sessions.delete(id);
+      sendJson(res, ok ? 200 : 404, ok ? { deleted: true } : { error: '会话不存在' });
     } else if (req.method === 'POST' && url.pathname === '/chat') {
-      await handleChat(req, res, llm);
+      await handleChat(req, res, ctx);
     } else if (req.method === 'GET' && url.pathname === '/chat/stream') {
-      await handleChatStream(req, res, llm);
+      await handleChatStream(req, res, ctx);
     } else {
-      sendJson(res, 404, { error: 'Not found', endpoints: ['POST /chat', 'GET /chat/stream?msg=', 'GET /health', 'GET /tools'] });
+      sendJson(res, 404, {
+        error: 'Not found',
+        endpoints: [
+          'POST /session', 'GET /session/:id', 'DELETE /session/:id',
+          'POST /chat', 'GET /chat/stream?msg=&sessionId=',
+          'GET /health', 'GET /tools',
+        ],
+      });
     }
   });
 
@@ -231,13 +267,13 @@ async function main() {
   });
   server.listen(PORT, () => {
     console.log(`🌐 监听 http://localhost:${PORT}`);
-    console.log(`   测试: curl -X POST http://localhost:${PORT}/chat -H "Content-Type: application/json" -d '{"message":"机械键盘有货吗"}'`);
   });
 
   // 优雅退出
   const shutdown = async () => {
     console.log('\n🛑 正在关闭...');
-    if (gateway) await gateway.shutdown();
+    ctx.sessions.shutdown();
+    if (ctx.gateway) await ctx.gateway.shutdown();
     server.close(() => process.exit(0));
   };
   process.on('SIGINT', shutdown);
