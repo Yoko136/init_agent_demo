@@ -150,13 +150,18 @@ export class McpGateway {
       return { error: true, message: `MCP 服务器 "${serverName}" 不可用` };
     }
 
+    let timerId: ReturnType<typeof setTimeout> | undefined;
+
     try {
       // 带超时的工具调用
       const result = await Promise.race([
         client.callTool({ name: toolName, arguments: args }),
-        new Promise<never>((_, reject) =>
-          setTimeout(() => reject(new Error(`工具执行超时 (${timeoutMs}ms)`)), timeoutMs),
-        ),
+        new Promise<never>((_, reject) => {
+          timerId = setTimeout(
+            () => reject(new Error(`MCP 工具执行超时 (${timeoutMs}ms)`)),
+            timeoutMs,
+          );
+        }),
       ]);
 
       // 解析 MCP 响应
@@ -185,6 +190,9 @@ export class McpGateway {
       return textParts.join('\n');
     } catch (error: any) {
       return { error: true, message: error.message || '工具执行失败' };
+    } finally {
+      // 关键修复：无论成功/失败/超时，都清理定时器
+      if (timerId !== undefined) clearTimeout(timerId);
     }
   }
 

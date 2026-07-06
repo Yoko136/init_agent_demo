@@ -80,15 +80,27 @@ export class ToolRegistry {
     }
 
     this.logger.debug(`调用工具: ${name}`, { args });
+
+    // 30s 超时包装
+    const TIMEOUT = 30000;
+    let timerId: ReturnType<typeof setTimeout> | undefined;
+
     try {
-      const result = await tool.handler(args);
+      const result = await Promise.race([
+        tool.handler(args),
+        new Promise<never>((_, reject) => {
+          timerId = setTimeout(() => reject(new Error(`工具 ${name} 执行超时 (${TIMEOUT}ms)`)), TIMEOUT);
+        }),
+      ]);
+
       const preview = JSON.stringify(result).slice(0, 100);
       this.logger.debug(`工具 ${name} 执行成功`, { result_preview: preview });
       return result;
     } catch (error: any) {
       this.logger.error(`工具 ${name} 执行失败: ${error.message}`);
-      // 返回错误信息给 LLM，让它知道出了什么问题
       return { error: true, message: error.message };
+    } finally {
+      if (timerId !== undefined) clearTimeout(timerId);
     }
   }
 
