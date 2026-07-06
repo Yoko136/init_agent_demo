@@ -32,6 +32,8 @@ export interface AgentLoopOptions {
   maxIterations: number;
   /** 每一步的回调（用于打印日志、流式输出等） */
   onStep?: (step: AgentStep) => void;
+  /** 取消信号——设置后可在迭代间隙中止 Agent */
+  signal?: AbortSignal;
 }
 
 export class AgentLoop {
@@ -62,6 +64,16 @@ export class AgentLoop {
 
     // 2. 进入 Think→Act→Observe 循环
     for (let i = 0; i < options.maxIterations; i++) {
+      // 检查取消信号
+      if (options.signal?.aborted) {
+        this.logger.info('Agent 收到取消信号，中止执行');
+        return {
+          reply: '（已取消）',
+          steps,
+          totalUsage,
+        };
+      }
+
       this.logger.debug(`迭代 ${i + 1}/${options.maxIterations}`);
 
       // ---- Think: 调 LLM 思考 ----
@@ -124,18 +136,19 @@ export class AgentLoop {
       }
 
       // ---- 情况 B: LLM 直接返回文字（任务完成） ----
-      if (response.finishReason === 'stop' && response.content) {
-        this.memory.addAssistant(response.content);
+      if (response.finishReason === 'stop') {
+        const reply = response.content || '（模型未返回文本内容）';
+        this.memory.addAssistant(reply);
         const stepDone: AgentStep = {
           state: AgentState.DONE,
           action: 'respond',
-          content: response.content,
+          content: reply,
         };
         steps.push(stepDone);
         options.onStep?.(stepDone);
 
         this.logger.info(`任务完成，共 ${i + 1} 次迭代，${totalUsage.totalTokens} tokens`);
-        return { reply: response.content, steps, totalUsage };
+        return { reply, steps, totalUsage };
       }
 
       // ---- 情况 C: 异常（被截断 / 内容过滤） ----
