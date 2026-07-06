@@ -7,6 +7,8 @@
     "dev": "pnpm --filter @agent/app dev",
     "cli": "pnpm --filter @agent/app cli",
     "server": "pnpm --filter @agent/app server",
+    "test": "vitest run",
+    "test:watch": "vitest",
     "build": "pnpm -r build",
     "clean": "pnpm -r exec rm -rf dist node_modules"
   },
@@ -15,5 +17,8 @@
   },
   "dependencies": {
     "typescript": "^6.0.3"
+  },
+  "devDependencies": {
+    "vitest": "^4.1.10"
   }
 }
