@@ -55,25 +55,39 @@ const DEFAULT_CONFIG: AgentConfig = {
 /** 从项目根目录加载 agent.config.json */
 export function loadAgentConfig(): AgentConfig {
   const configPath = path.join(projectRoot, 'agent.config.json');
+
+  // 文件不存在 → 默认配置（这是合理的，用户可能还没创建）
   if (!fs.existsSync(configPath)) {
-    console.warn('⚠️  agent.config.json 不存在，使用默认配置（无 MCP 服务器，无 Skills）');
+    console.warn('⚠️  agent.config.json 不存在，使用默认配置');
     return DEFAULT_CONFIG;
   }
+
+  let parsed: any;
   try {
     const raw = fs.readFileSync(configPath, 'utf-8');
-    const parsed = JSON.parse(raw);
-    return {
-      mcp: {
-        servers: parsed.mcp?.servers || [],
-      },
-      skills: {
-        directory: path.resolve(projectRoot, parsed.skills?.directory || './skills'),
-      },
-    };
+    parsed = JSON.parse(raw);
   } catch (err: any) {
-    console.error(`❌ 解析 agent.config.json 失败: ${err.message}，使用默认配置`);
-    return DEFAULT_CONFIG;
+    throw new Error(`❌ agent.config.json 解析失败: ${err.message}\n   文件: ${configPath}`);
   }
+
+  // 校验 MCP 服务器配置
+  const servers = parsed.mcp?.servers || [];
+  for (let i = 0; i < servers.length; i++) {
+    const s = servers[i];
+    if (!s.name || typeof s.name !== 'string') {
+      throw new Error(`❌ agent.config.json: mcp.servers[${i}] 缺少 "name" 字段`);
+    }
+    if (!s.command || typeof s.command !== 'string') {
+      throw new Error(`❌ agent.config.json: mcp.servers[${i}] ("${s.name || 'unknown'}") 缺少 "command" 字段`);
+    }
+  }
+
+  return {
+    mcp: { servers },
+    skills: {
+      directory: path.resolve(projectRoot, parsed.skills?.directory || './skills'),
+    },
+  };
 }
 
 // ---- System Prompt 构建 ----

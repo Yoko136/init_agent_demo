@@ -202,6 +202,20 @@ const mockProducts: MockProduct[] = [
 
 // ---- 旧业务函数 ----
 
+// 每个 orderId 的串行化锁
+const orderLocks = new Map<string, Promise<any>>();
+
+function withLock<T>(orderId: string, fn: () => Promise<T>): Promise<T> {
+  const prev = orderLocks.get(orderId) || Promise.resolve();
+  const next = prev.then(fn, fn).finally(() => {
+    if (orderLocks.get(orderId) === next) {
+      orderLocks.delete(orderId);
+    }
+  });
+  orderLocks.set(orderId, next);
+  return next;
+}
+
 /** 按姓名模糊搜用户 */
 export async function searchUserByName(name: string) {
   const result = mockUsers.filter(u => u.name.includes(name));
@@ -245,23 +259,33 @@ export async function getProductsByCategory(category: string) {
 
 /** 取消订单 */
 export async function cancelOrder(orderId: string) {
-  const order = mockOrders.find(o => o.orderId === orderId);
-  if (!order) return { success: false, message: '订单不存在' };
-  if (order.status === '已发货' || order.status === '运输中') return { success: false, message: '已发货/运输中订单无法取消，请申请退款' };
-  if (order.status === '已取消') return { success: false, message: '订单已经是取消状态' };
-  if (order.status === '退款中') return { success: false, message: '订单正在退款中，无需取消' };
-  order.status = '已取消';
-  return { success: true, message: `订单 ${orderId} 已取消` };
+  return withLock(orderId, async () => {
+    const idx = mockOrders.findIndex(o => o.orderId === orderId);
+    if (idx === -1) return { success: false, message: '订单不存在' };
+    const order = mockOrders[idx];
+    if (order.status === '已发货' || order.status === '运输中') {
+      return { success: false, message: '已发货/运输中订单无法取消，请申请退款' };
+    }
+    if (order.status === '已取消') return { success: false, message: '订单已经是取消状态' };
+    if (order.status === '退款中') return { success: false, message: '订单正在退款中，无需取消' };
+    // immutable replace - 不改原对象
+    mockOrders[idx] = { ...order, status: '已取消' as const };
+    return { success: true, message: `订单 ${orderId} 已取消` };
+  });
 }
 
 /** 申请退款 */
 export async function requestRefund(orderId: string, reason: string) {
-  const order = mockOrders.find(o => o.orderId === orderId);
-  if (!order) return { success: false, message: '订单不存在' };
-  if (order.status === '待付款') return { success: false, message: '待付款订单无需退款，直接取消即可' };
-  if (order.status === '已取消') return { success: false, message: '订单已取消，无法退款' };
-  if (order.status === '退款中') return { success: false, message: '退款正在处理中' };
-  if (order.status === '已完成') return { success: false, message: '已完成订单超过7天无法退款，请联系客服' };
-  order.status = '退款中';
-  return { success: true, message: `订单 ${orderId} 退款申请已提交，原因: ${reason}` };
+  return withLock(orderId, async () => {
+    const idx = mockOrders.findIndex(o => o.orderId === orderId);
+    if (idx === -1) return { success: false, message: '订单不存在' };
+    const order = mockOrders[idx];
+    if (order.status === '待付款') return { success: false, message: '待付款订单无需退款，直接取消即可' };
+    if (order.status === '已取消') return { success: false, message: '订单已取消，无法退款' };
+    if (order.status === '退款中') return { success: false, message: '退款正在处理中' };
+    if (order.status === '已完成') return { success: false, message: '已完成订单超过7天无法退款，请联系客服' };
+    // immutable replace
+    mockOrders[idx] = { ...order, status: '退款中' as const };
+    return { success: true, message: `订单 ${orderId} 退款申请已提交，原因: ${reason}` };
+  });
 }
